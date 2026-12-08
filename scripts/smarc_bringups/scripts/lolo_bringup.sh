@@ -13,12 +13,10 @@ else
     USE_SIM_TIME=True
 fi
 
-# New variables for wasp_bt.launch and wasp_mqtt_agent.launch
+# waraps_vehicle and waraps_officer
 AGENT_TYPE=subsurface
 PULSE_RATE=0.5 # Hz
-CONTEXT=tuper # change this to 'smarc' or something else, then connect to the same context using sim to avoid clutter
-
-BT_LOG_MODE=compact # can be 'compact' or 'verbose'
+CONTEXT=lolo # change this to 'smarc' or something else, then connect to the same context using sim to avoid clutter
 
 if [ "$USE_SIM_TIME" = "True" ]; then
     REALSIM=simulation
@@ -42,19 +40,22 @@ tmux select-window -t $SESSION:0
 tmux send-keys "Remember to start the logging!" 
 
 # Controllers
-CONTROLLER_CMD="sleep 2; ros2 launch lolo_controllers lolo_controllers_launch.py robot_name:=$ROBOT_NAME use_sim_time:=$USE_SIM_TIME"
-DESCRIPTION_CMD="sleep 2; ros2 launch lolo_description lolo_description.launch"
+#CONTROLLER_CMD="sleep 2; ros2 launch lolo_controllers lolo_controllers_launch.py robot_name:=$ROBOT_NAME use_sim_time:=$USE_SIM_TIME"
+CONTROLLER_CMD="sleep 2; ros2 launch lolo_controllers_cpp control_launch.py  robot_name:=$ROBOT_NAME use_sim_time:=$USE_SIM_TIME"
+DESCRIPTION_CMD="sleep 2; ros2 launch lolo_description lolo_description.launch robot_name:=$ROBOT_NAME"
 tmux_make_layout "$SESSION" Controllers "
 col(
     var(CONTROLLER_CMD),
     var(DESCRIPTION_CMD)
 )"
 
-# BT.
-SMARC_BT_CMD="ros2 launch wasp_bt wasp_bt.launch robot_name:=$ROBOT_NAME agent_type:=$AGENT_TYPE pulse_rate:=$PULSE_RATE use_sim_time:=$USE_SIM_TIME bt_log_mode:=$BT_LOG_MODE $AGENT_UUID_ARG"
-tmux_make_layout "$SESSION" wasp-bt "
-col(
-    var(SMARC_BT_CMD)
+# Level 1 and the officer, in separate panes. The vehicle launch is the old mqtt agent.
+VEHICLE_CMD="ros2 launch waraps_officer waraps_vehicle.launch robot_name:=$ROBOT_NAME agent_type:=$AGENT_TYPE pulse_rate:=$PULSE_RATE use_sim_time:=$USE_SIM_TIME $AGENT_UUID_ARG"
+OFFICER_CMD="ros2 launch waraps_officer waraps_officer.launch robot_name:=$ROBOT_NAME pulse_rate:=$PULSE_RATE use_sim_time:=$USE_SIM_TIME"
+tmux_make_layout "$SESSION" waraps "
+row(
+    var(VEHICLE_CMD),
+    var(OFFICER_CMD)
 )"
 
 # Lolo Action servers
@@ -122,7 +123,8 @@ else
 fi
 
 if [ "$REALSIM" = "real" ]; then
-    HEALTH_MONITORING_CMD="sleep 5; ros2 launch lolo_health_checker lolo_health_checker.launch robot_name:=$ROBOT_NAME"
+    #HEALTH_MONITORING_CMD="sleep 5; ros2 launch lolo_health_checker lolo_health_checker.launch robot_name:=$ROBOT_NAME"
+    HEALTH_MONITORING_CMD="ros2 run lolo_health_checker_cpp lolo_health_checker_cpp --ros-args -r __ns:=/lolo"
     LOLO_MQTT_BRIDGE_CMD="ros2 run lolo_local_mqtt_translator lolo_local_translator_node"
     tmux_make_layout "$SESSION" Health-monitoring "
     col(
@@ -172,7 +174,7 @@ if [ "$REALSIM" = "real" ]; then
     )"
 fi
 
-ZENOH_CMD="ros2 run rmw_zenoh_cpp rmw_zenohd"
+ZENOH_CMD="export ZENOH_CONFIG_OVERRIDE='listen/endpoints=[\"tcp/0.0.0.0:7447\"]' && ros2 run rmw_zenoh_cpp rmw_zenohd"
 
 tmux_make_layout "$SESSION" zenoh "
 col(

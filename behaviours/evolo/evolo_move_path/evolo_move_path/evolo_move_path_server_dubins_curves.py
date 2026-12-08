@@ -17,7 +17,7 @@ from rclpy.time import Duration, Time
 from nav_msgs.msg import Path, Odometry
 from geometry_msgs.msg import TwistStamped, PoseStamped, Quaternion, Point, PointStamped
 from tf2_ros import Buffer, TransformListener
-from smarc_utilities import georef_utils
+from smarc_georef_cpp import GeorefUtils
 from evolo_msgs.msg import Topics as evoloTopics
 from smarc_msgs.msg import Topics as smarcTopics
 from dubins_planner.dubins import Waypoint, calc_dubins_path, dubins_traj
@@ -140,6 +140,7 @@ class EvoloMovePath:
         self._tf_buffer   = Buffer()
         self._tf_listener = TransformListener(self._tf_buffer, self._node,
                                               spin_thread=True)
+        self._georef = GeorefUtils(node=self._node)
 
         self.robot_position        = PoseStamped()
         self.robot_position_time   = None
@@ -683,7 +684,7 @@ class EvoloMovePath:
     # ─────────────────────────────────────────────────────────────────────────
     # Action callbacks
     # ─────────────────────────────────────────────────────────────────────────
-    def _on_goal_received(self, goal_request):
+    def _on_goal_received(self, goal_request: dict) -> tuple[bool, str]:
         try:
             raw_speed = goal_request.get('speed', 'standard')
             if isinstance(raw_speed, (int, float)):
@@ -697,7 +698,7 @@ class EvoloMovePath:
 
             waypoints = goal_request.get('waypoints', [])
             if not waypoints:
-                return False
+                return False, 'No waypoints in the goal.'
 
             self.target_list    = []
             self.target_list_latlon = []
@@ -723,15 +724,15 @@ class EvoloMovePath:
             if not self.target_list:
                 self._node.get_logger().error(
                     '[GoalReceived] No valid waypoints — goal rejected')
-                return False
+                return False, 'No valid waypoints.'
 
             self._node.get_logger().info(
                 f'[GoalReceived] {len(self.target_list)} waypoint(s) queued — '
                 'filtering deferred to prepare_loop')
-            return True
+            return True, ''
         except Exception as e:
             self._node.get_logger().info(f"Failed to parse goal request: {str(e)}")
-            return False
+            return False, f'Failed to parse goal request: {str(e)}'
 
     def _on_cancel_received(self):
         self._send_stop()
@@ -801,14 +802,14 @@ class EvoloMovePath:
         ]
 
 
-    def _loop_inner(self):
+    def _loop_inner(self) -> tuple[bool | None, str]:
         time_now = int(self._node.get_clock().now().nanoseconds * 1e-9)
         if time_now - self.action_started_time > self.timeout:
             self._send_stop()
-            return False
+            return False, 'Action timed out.'
 
         if self.robot_position_time is None or self.current_yaw is None:
-            return None
+            return None, ''
 
         if self.dubins_path is None:
             try:
@@ -828,12 +829,12 @@ class EvoloMovePath:
                                 'No point after filter')
 
                 if not self._plan_global_dubins():
-                    return None
+                    return None, ''
 
             except MissionAbortError as e:
                 self._node.get_logger().error(f'[MissionAbort] {e}')
                 self._send_stop()
-                return False
+                return False, f'Mission aborted: {e}'
 
         robot_pos = self.robot_position.pose.position
 
@@ -874,7 +875,7 @@ class EvoloMovePath:
         if self.path_cursor >= len(path) - 1 and dist_to_goal < tolerance:
             self._node.get_logger().info('End of Dubins path reached')
             self._send_stop()
-            return True
+            return True, ''
 
         cx, cy, cyaw = path[self.path_cursor]
         dist_to_curve = abs(
@@ -916,7 +917,7 @@ class EvoloMovePath:
         cmd.twist.twist.angular.z   = yaw_diff  
         self.speed_pub.publish(cmd)
 
-        return None
+        return None, ''
 
     # ─────────────────────────────────────────────────────────────────────────
     def _find_closest(self, robot_pos, start, end):
@@ -1084,14 +1085,14 @@ class EvoloMovePath:
         geopoint.latitude  = point_list[0]
         geopoint.longitude = point_list[1]
         geopoint.altitude  = 0.0
-        utm_pt = georef_utils.convert_latlon_to_utm(geopoint)
-        ps = PoseStamped()
-        ps.header        = utm_pt.header
-        ps.pose.position = utm_pt.point
-        yaw = math.radians(point_list[2]) if len(point_list) > 2 else 0.0
-        q = euler2quat(0, 0, yaw, axes='sxyz')
-        ps.pose.orientation = Quaternion(x=q[1], y=q[2], z=q[3], w=q[0])
         try:
+            utm_pt = self._georef.geopoint_to_point_stamped(geopoint)
+            ps = PoseStamped()
+            ps.header        = utm_pt.header
+            ps.pose.position = utm_pt.point
+            yaw = math.radians(point_list[2]) if len(point_list) > 2 else 0.0
+            q = euler2quat(0, 0, yaw, axes='sxyz')
+            ps.pose.orientation = Quaternion(x=q[1], y=q[2], z=q[3], w=q[0])
             t = self._tf_buffer.lookup_transform(
                 target_frame=self.frame_id,
                 source_frame=ps.header.frame_id,
@@ -1133,7 +1134,7 @@ class EvoloMovePath:
 def main():
     rclpy.init()
     node = Node('evolo_move_path_action_server')
-    EvoloMovePath(node, 'move_path')
+    server = EvoloMovePath(node, 'move_path')
     executor = MultiThreadedExecutor()
     executor.add_node(node)
     try:
@@ -1141,6 +1142,7 @@ def main():
     except KeyboardInterrupt:
         node.get_logger().info('Shutting down')
     finally:
+        server._georef.shutdown()
         executor.shutdown()
         node.destroy_node()
         rclpy.shutdown()

@@ -11,7 +11,7 @@ Mission:
   2. FollowSetpoint   - UKF-consistent COURSE control toward the live UKF
                         setpoint, holding depth + min-altitude, modulating RPM
                         with a PID/bang-bang law. Fails when the estimate
-                        diverges from truth (measured delta_pos); succeeds when
+                        stays diverged past the hold window; succeeds when
                         the setpoint stops moving.
   3. MoveToLastSetpoint - settle on the last setpoint within final_arrival_tolerance.
   4. SurfaceAndReturn - delegate to auv_depth_move_to with target_depth=-1 to
@@ -55,7 +55,6 @@ from lolo_tuper.tuper_behaviours import (
 GOAL_DEFAULTS = {
     "min_rpm": 400.0,
     "max_rpm": 700.0,
-    "max_delta_pos": 5.0,
 }
 
 
@@ -199,9 +198,12 @@ class LoloTuperBT:
         self._stale_grace_period = float(gp('stale_grace_period', 10.0))
         self._pose_topic = gp('pose_topic', '/follower/ukf/pose')
         self._setpoint_topic = gp('setpoint_topic', '/follower/ukf/setpoint')
-        # Measured estimate-vs-truth divergence (std_msgs/Float32). The follow
-        # loop fails the task when this exceeds the goal's max_delta_pos.
+        # UKF estimate vs the INS fix (std_msgs/Float32), published underwater
+        # as well as on the surface. Above max_delta_pos the follow loop holds
+        # course; it fails only after delta_hold_fail_s.
         self._delta_pos_topic = gp('delta_pos_topic', '/follower/ukf/delta_pos')
+        self._max_delta_pos = float(gp('max_delta_pos', 10.0))
+        self._delta_hold_fail_s = float(gp('delta_hold_fail_s', 45.0))
         # Onboard nav (relative -> resolved in the robot namespace) used to
         # bootstrap toward the initial_setpoint before the UKF is live.
         self._odom_topic = gp('odom_topic', 'smarc/odom')
@@ -282,21 +284,19 @@ class LoloTuperBT:
             return json.loads(jp) if isinstance(jp, str) else jp
         return goal_request
 
-    def _validate_goal(self, req: dict) -> bool:
+    def _goal_problem(self, req: dict) -> str | None:
+        """What is wrong with the goal request, or None when it is usable."""
         if not isinstance(req, dict):
-            self.log("Goal request is not a dict, rejecting.")
-            return False
+            return "Goal request is not a dict."
         missing = self._goal_template.keys() - req.keys()
         if missing:
-            self.log(f"Goal request missing required fields: {missing}")
-            return False
+            return f"Goal request missing required fields: {sorted(missing)}"
         for key in ("start_position", "initial_setpoint"):
             sub = req.get(key)
             if not isinstance(sub, dict) or not ({"latitude", "longitude"} <= sub.keys()):
-                self.log(f"Goal field '{key}' must be a geopoint with "
-                         "latitude and longitude (altitude optional).")
-                return False
-        return True
+                return (f"Goal field '{key}' must be a geopoint with "
+                        "latitude and longitude (altitude optional).")
+        return None
 
     @staticmethod
     def _to_geopoint(wp: dict) -> GeoPoint:
@@ -329,7 +329,9 @@ class LoloTuperBT:
             min_altitude=float(g["min_altitude"]),
             min_rpm=float(g["min_rpm"]),
             max_rpm=float(g["max_rpm"]),
-            max_delta_pos=float(g["max_delta_pos"]),
+            max_delta_pos=float(req.get("max_delta_pos", self._max_delta_pos)),
+            delta_hold_fail_s=float(req.get(
+                "delta_hold_fail_s", self._delta_hold_fail_s)),
             setpoint_stop_tolerance=float(g["setpoint_stop_tolerance"]),
             setpoint_stop_period=float(g["setpoint_stop_period"]),
             setpoint_stop_speed=float(req.get(
@@ -346,18 +348,20 @@ class LoloTuperBT:
                 "dive_entry_rpm", self._dive_entry_rpm)),
         )
 
-    def _on_goal_received(self, goal_request: dict) -> bool:
+    def _on_goal_received(self, goal_request: dict) -> tuple[bool, str]:
         self.log(f"Received new goal request: {goal_request}")
         self._reset_states()
 
         try:
             req = self._unwrap_goal(goal_request)
-            if not self._validate_goal(req):
-                return False
+            problem = self._goal_problem(req)
+            if problem is not None:
+                self.log(problem)
+                return False, problem
             self._goal_obj = self._parse_goal(req)
         except Exception as e:  # noqa: BLE001
             self.log(f"Exception while parsing goal request: {e}")
-            return False
+            return False, f'Exception while parsing goal request: {e}'
 
         # Make sure the stop-detector retains enough history for this mission.
         self._follower_state.set_stop_window_period(
@@ -365,7 +369,7 @@ class LoloTuperBT:
 
         self._publish_goal_params()
         self.log("Goal accepted.")
-        return True
+        return True, ''
 
     def _publish_goal_params(self) -> None:
         """Latch the resolved per-run goal + active gains so bags self-document."""
@@ -408,12 +412,14 @@ class LoloTuperBT:
         # return-leg timeout). Floored at a small positive value; if the budget
         # is genuinely spent, _loop_inner fails the mission on the next tick.
         leg_timeout = max(round(self._mission_remaining(), 1), 1.0)
+        # LoLo's depth-move server reads the hyphenated waypoint keys the
+        # mission planner sends (target-depth, min-altitude).
         return json.dumps({
             "waypoint": {
                 "latitude": geopoint.latitude,
                 "longitude": geopoint.longitude,
-                "target_depth": target_depth,
-                "min_altitude": g.min_altitude,
+                "target-depth": target_depth,
+                "min-altitude": g.min_altitude,
                 "rpm": rpm,
                 "timeout": leg_timeout,
                 "tolerance": tolerance,
@@ -459,7 +465,7 @@ class LoloTuperBT:
         s += "\nFollower state:"
         s += f"\n pose_fresh: {fs.pose_fresh}"
         dpos = fs.delta_pos
-        s += f"\n delta_pos: {dpos:.2f}m" if dpos is not None else "\n delta_pos: ??? (no truth)"
+        s += f"\n delta_pos: {dpos:.2f}m" if dpos is not None else "\n delta_pos: ??? (stale)"
         s += f"\n setpoint_fresh: {fs.setpoint_fresh}"
         if self._mission_timeout is not None:
             s += (f"\n mission: {self._mission_elapsed():.0f}s / "
@@ -468,14 +474,14 @@ class LoloTuperBT:
         return s
 
     # ------------------------------------------------------------- main loop
-    def _loop_inner(self) -> bool | None:
+    def _loop_inner(self) -> tuple[bool | None, str]:
         # This is the BT "engine": GentlerActionServer calls _loop_inner once per
         # control cycle (control_frequency Hz) while a goal is active. Each call
         # ticks the whole tree once and maps the root status to the action result:
         #   RUNNING -> None (keep going), SUCCESS -> True, FAILURE -> False.
         if self._bt is None:
             self.log("Behaviour tree not set up, failing.")
-            return False
+            return False, 'Behaviour tree not set up.'
 
         # Whole-mission timeout: the BT is the authoritative timer. Fail the task
         # as soon as the budget is exhausted, regardless of which phase is active.
@@ -485,7 +491,7 @@ class LoloTuperBT:
                      f"(budget {self._mission_timeout:.0f}s).")
             self._publish_telemetry()
             self._reset_states()
-            return False
+            return False, 'TUPER mission timed out.'
 
         # One tick = one traversal of the tree (GoToStart -> Follow -> ...).
         self._bt.tick()
@@ -500,12 +506,12 @@ class LoloTuperBT:
         if status == Status.SUCCESS:
             self.log("TUPER mission complete.")
             self._reset_states()
-            return True
+            return True, ''
         if status == Status.FAILURE:
             self.log("TUPER mission failed.")
             self._reset_states()
-            return False
-        return None
+            return False, 'TUPER mission failed.'
+        return None, ''
 
     def _publish_telemetry(self) -> None:
         """Publish the shared control telemetry dict as JSON (control rate)."""

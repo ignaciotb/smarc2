@@ -2,7 +2,6 @@
 
 import rclpy
 from rclpy.node import Node
-from rclpy.time import Duration, Time
 from rclpy.executors import MultiThreadedExecutor
 
 import traceback
@@ -16,11 +15,10 @@ from nav_msgs.msg import Odometry
 
 
 from tf2_geometry_msgs import do_transform_pose_stamped
-from tf2_ros import Buffer, TransformListener
 
 from smarc_action_base.gentler_action_server import GentlerActionServer
 
-from smarc_utilities.georef_utils import convert_latlon_to_utm
+from smarc_georef_cpp import GeorefUtils
 from smarc_utilities.node_utils import typed_param_declare
 
 from dji_msgs.msg import Topics as DJITopics
@@ -31,6 +29,7 @@ class RecoverAction():
     def __init__(self,
                  node: Node):
         self._node : Node = node
+        self._georef = GeorefUtils(node=self._node)
 
         self._declare_parameters()
         self._read_parameters()
@@ -43,8 +42,6 @@ class RecoverAction():
 
         self._node.create_subscription(Odometry, SmarcTopics.ODOM_TOPIC, self._odom_cb, 10)
 
-        self._tf_buffer = Buffer()
-        self._tf_listener = TransformListener(self._tf_buffer, self._node, spin_thread=True)
 
         self._as = GentlerActionServer(
             node,
@@ -64,7 +61,7 @@ class RecoverAction():
     def _loginfo(self, msg: str):
         self._node.get_logger().info(f"[RecoverAction] {msg}")
 
-    def _on_goal_received(self, goal_request: dict) -> bool:
+    def _on_goal_received(self, goal_request: dict) -> tuple[bool, str]:
         try:
             geopoint_SAM = GeoPoint()
             geopoint_SAM.latitude = goal_request['object_position']['latitude']
@@ -85,14 +82,14 @@ class RecoverAction():
             self.raise_vertical = float(goal_request["raise_vertical"])
         except KeyError:
             self._loginfo(f"Goal request is missing a required field, received:\n {goal_request}")
-            return False
+            return False, 'Goal request is missing a required field.'
 
         try:
-            SAM_pose_utm = convert_latlon_to_utm(geopoint_SAM)
-            buoy_pose_utm = convert_latlon_to_utm(geopoint_buoy)
+            SAM_pose_utm = self._georef.geopoint_to_point_stamped(geopoint_SAM)
+            buoy_pose_utm = self._georef.geopoint_to_point_stamped(geopoint_buoy)
         except:
             self._loginfo(f"Failed to convert geopoint to UTM, received:\n SAM: {geopoint_SAM}\n Buoy: {geopoint_buoy}")
-            return False
+            return False, 'Failed to convert geopoint to UTM.'
         
         try:
             self.SAM_pose_posestamped = self.point_to_pose(SAM_pose_utm)
@@ -107,27 +104,27 @@ class RecoverAction():
             self._loginfo(f"Quad in {self.ODOM_FRAME} is {self._str_posestamp(self.quad_pose_stamped)}")
         except:
             self._loginfo(f"Failed to transform goal target frame {self.ODOM_FRAME}. Check TF tree.")
-            return False
+            return False, f'Failed to transform goal target frame {self.ODOM_FRAME}. Check TF tree.'
 
         try:
             dist = self.compute_distance(self.SAM_pose_odom, self.buoy_pose_odom)
         except:
             self._loginfo("Could not successfully compute distance between sam and buoy in odom frame. Rejecting goal!\n")
-            return False
+            return False, 'Could not compute distance between sam and buoy in odom frame.'
                 
         if dist >= self.width_goal_threshold:
             self._loginfo(f"Rejecting goal due to violating distance threshold between sam and buoy. Criteria: {dist:.1f} >= {self.width_goal_threshold:.1f}")
-            return False
+            return False, f'SAM-buoy distance {dist:.1f} m is at or over the threshold {self.width_goal_threshold:.1f} m.'
 
         try:
             dist = self.compute_distance(self.SAM_pose_odom, self.quad_pose_stamped)
             if dist >= self.dist_goal_threshold:
-                err_str = f'Rejecting goal due to violating distance threshold between sam and quad. Criteria: {dist:.1f} >= {self.dist_goal_threshold:.1f}'
+                err_str = f'SAM-quad distance {dist:.1f} m is at or over the threshold {self.dist_goal_threshold:.1f} m.'
                 self._loginfo(err_str)
-                return False
+                return False, err_str
         except:
             self._loginfo("Could not successfully compute distance between sam and quad in odom frame. Rejecting goal!\n")
-            return False
+            return False, 'Could not compute distance between sam and quad in odom frame.'
 
         self._read_parameters()
 
@@ -188,24 +185,24 @@ class RecoverAction():
 
         if self.swoop_vertical <= 0 or self.swoop_horizontal <= 0 or self.raise_horizontal <= 0 or self.raise_vertical <= 0:
             self._loginfo(f"Rejecting goal due to non-positive swoop_vertical, swoop_horizontal, raise_horizontal or raise_vertical ({self.swoop_vertical}, {self.swoop_horizontal}, {self.raise_horizontal}, {self.raise_vertical})")
-            return False
+            return False, f'Non-positive swoop_vertical, swoop_horizontal, raise_horizontal or raise_vertical ({self.swoop_vertical}, {self.swoop_horizontal}, {self.raise_horizontal}, {self.raise_vertical})'
         
         if self.straight_before_rope >= self.straight_distance:
             self._loginfo(f"Rejecting goal due to straight_before_rope >= straight_distance ({self.straight_before_rope} >= {self.straight_distance})")
-            return False
+            return False, f'straight_before_rope >= straight_distance ({self.straight_before_rope} >= {self.straight_distance})'
 
         if self.swoop_vertical < self.min_height_above_water:
             self._loginfo(f"Rejecting goal due to swoop_vertical < min_height_above_water ({self.swoop_vertical} < {self.min_height_above_water})")
-            return False
+            return False, f'swoop_vertical < min_height_above_water ({self.swoop_vertical} < {self.min_height_above_water})'
         
         if self.raise_vertical < self.min_height_above_water:
             self._loginfo(f"Rejecting goal due to raise_vertical < min_height_above_water ({self.raise_vertical} < {self.min_height_above_water})")
-            return False
+            return False, f'raise_vertical < min_height_above_water ({self.raise_vertical} < {self.min_height_above_water})'
         
         # Accepts as all criteria fulfilled
         self._loginfo(f"Accepting Goal: {goal_request}")
         self._loginfo(f'Using start pos {self.pickup_traj_start_point} → touchdown pos {self.touchdown}')
-        return True
+        return True, ''
 
 
     def _on_cancel_received(self) -> bool:
@@ -217,7 +214,7 @@ class RecoverAction():
         return
 
 
-    def _loop_inner(self) -> bool|None:
+    def _loop_inner(self) -> tuple[bool | None, str]:
         """
         Periodic function triggered by ROS timer:
         1. Waits until both SAM and quad poses are available.
@@ -233,10 +230,10 @@ class RecoverAction():
         # 1. Ensure both poses have been received
         if self.SAM_pose_odom_array is None:
             self._loginfo('Waiting for both SAM odom...')
-            return None
+            return None, ''
         if self.quad_pose is None: 
             self._loginfo('Waiting for Quad odom...')
-            return None
+            return None, ''
         
         s = "\nRunning...:"
         s += f"\n  SAM: {self._str_posestamp(self.SAM_pose_odom)}"
@@ -261,7 +258,7 @@ class RecoverAction():
                 # Step toward the start point at fly_to_start_point_velocity
                 if self.pickup_traj_start_point is None:
                     self._loginfo(f'pickup_traj_start_point is {self.pickup_traj_start_point}, Failing')
-                    return False
+                    return False, 'pickup_traj_start_point is None.'
                 pose_msg = PoseStamped()
                 pose_msg.header.stamp = self._node.get_clock().now().to_msg()
                 pose_msg.header.frame_id = self.ODOM_FRAME;
@@ -273,7 +270,7 @@ class RecoverAction():
                 s += f'\n >> Moving to start: {dist:.2f} m remaining'
 
             self._loginfo(s)
-            return None
+            return None, ''
 
         # 4. Phase 2: publish tau-law trajectory or switch to flat phase
         if not self.forward_phase and self.step_index < len(self.waypoints):
@@ -312,7 +309,7 @@ class RecoverAction():
                 s += f'\n >> Tau phase: Distance to target {target_distance:.2f} m step_index: {self.step_index}, target_index: {self.target_index}'
             
             self._loginfo(s)
-            return None
+            return None, ''
 
         # 5. Phase 3: Flat Phase: move straight ahead at constant flat_forward_velocity
         if self.forward_phase and not self.incline_phase and self.straight_distance > self.setpoint_tolerance:
@@ -330,13 +327,13 @@ class RecoverAction():
 
             s += f'\n >> Flat phase: Distance Remaining {self.straight_distance:.2f} m Waiting for {self.setpoint_tolerance:.2f} m'
             self._loginfo(s)
-            return None
+            return None, ''
 
         # 6. Phase 4: Incline Phase: ascend at 45° with flat_forward_velocity
         if self.forward_phase and not self.incline_phase:
             if self.flat_direction is None:
                 self._loginfo('flat_direction is None, failing')
-                return False
+                return False, 'flat_direction is None.'
             
             # initialize incline direction once
             vec3D = np.array([self.flat_direction[0]*self.raise_horizontal, self.flat_direction[1]*self.raise_horizontal, self.raise_vertical]) 
@@ -347,7 +344,7 @@ class RecoverAction():
         
         if self.incline_distance is None:
             self._loginfo('incline_distance is None, failing')
-            return False
+            return False, 'incline_distance is None.'
         
         if self.incline_phase and self.incline_distance > self.setpoint_tolerance:
             self.incline_distance = np.linalg.norm(self.quad_pose - self.incline_final)
@@ -362,11 +359,11 @@ class RecoverAction():
 
             s += f'\n >> Incline Phase: Distance Remaining {self.incline_distance:.2f} m Waiting for {self.setpoint_tolerance:.2f} m'
             self._loginfo(s)
-            return None
+            return None, ''
 
         # 7. All done
         self._loginfo('All phases completed. Action success.')
-        return True
+        return True, ''
 
 
     def _give_feedback(self) -> str:
@@ -415,12 +412,7 @@ class RecoverAction():
         Returns:
             PoseStamped in specified frame
         """
-        t = self._tf_buffer.lookup_transform(
-            target_frame=target,
-            source_frame=pose_stamped.header.frame_id,
-            time=Time(seconds=0),
-            timeout=Duration(seconds=1),
-        )
+        t = self._georef.lookup_transform(target, pose_stamped.header.frame_id, 1.0)
         return do_transform_pose_stamped(pose_stamped, t)
 
     

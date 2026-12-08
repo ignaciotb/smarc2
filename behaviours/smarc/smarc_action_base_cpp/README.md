@@ -27,10 +27,10 @@ This is a simple wrapper around `smarc_msgs::action::BaseAction`. It accepts the
 The user-provided callbacks are:
 
 ```cpp
-bool on_goal_received(const nlohmann::json & goal);
+GentlerActionServer::GoalVerdict on_goal_received(const nlohmann::json & goal);
 bool on_cancel_received();
 void prepare_loop();
-GentlerActionServer::LoopStatus loop_inner();
+GentlerActionServer::LoopResult loop_inner();
 std::string give_feedback();
 ```
 
@@ -41,6 +41,10 @@ LoopStatus::SUCCESS
 LoopStatus::FAILURE
 LoopStatus::RUNNING
 ```
+
+The result's `failure_reason` is filled when the server shuts down, a newer goal preempts the running one, the goal is cancelled, or a callback throws. `on_goal_received` and `loop_inner` hand back a reason with their verdict: `return {false, "The waypoint has no depth."};` and `return {LoopStatus::FAILURE, "Goal too far away"};`. A bare `bool` or `LoopStatus` still works, and a refusal or failure without a reason is sent as `missing reason`.
+
+A refused goal is accepted and then aborted at once with its reason, because a ROS goal rejection carries no text. It never replaces the goal that is running.
 
 Additionally, the action server publishes the WARA-PS heartbeat so the action can be discovered in the same way as the Python action servers.
 

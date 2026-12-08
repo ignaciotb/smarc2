@@ -3,13 +3,10 @@ import math
 import json
 
 from nav_msgs.msg import Odometry
-from geometry_msgs.msg import PoseStamped
+from geometry_msgs.msg import PointStamped, PoseStamped
 from geographic_msgs.msg import GeoPoint
 from smarc_msgs.msg import Topics as smarcTopics
-from smarc_utilities import georef_utils
-from tf2_ros import Buffer, TransformListener
-from tf2_geometry_msgs import do_transform_pose_stamped
-from rclpy.time import Time, Duration
+from smarc_georef_cpp import GeorefUtils
 
 from rclpy.node import Node
 from rclpy.callback_groups import ReentrantCallbackGroup
@@ -122,8 +119,7 @@ class SearchArea(Node):
             loop_frequency=5.0,
         )
 
-        self._tf_buffer   = Buffer()
-        self._tf_listener = TransformListener(self._tf_buffer, self)
+        self._georef = GeorefUtils(node=self)
         self._robot_pose_raw: PoseStamped | None = None
 
         self.robot_sub = self.create_subscription(
@@ -134,13 +130,13 @@ class SearchArea(Node):
 
 
     # ─────────────────────────────────────────────────────────────────────────
-    def _on_goal_received(self, payload: dict) -> bool:
+    def _on_goal_received(self, payload: dict) -> tuple[bool, str]:
         area_pts = payload.get('area', [])
         if not area_pts or len(area_pts) < 3:
             self.get_logger().error('[Goal] Need >= 3 area points')
-            return False
+            return False, 'Need >= 3 area points.'
         self._pending_payload = payload
-        return True
+        return True, ''
 
 
     # ─────────────────────────────────────────────────────────────────────────
@@ -189,12 +185,12 @@ class SearchArea(Node):
 
 
     # ─────────────────────────────────────────────────────────────────────────
-    def _loop_inner(self) -> bool | None:
+    def _loop_inner(self) -> tuple[bool | None, str]:
         if getattr(self, '_server_unavailable', False):
-            return False
+            return False, f'move_path action server unavailable: {self.move_path_action}.'
 
         if not self._waypoints_latlon:
-            return False
+            return False, 'No waypoints generated.'
 
         # ── Phase 1: send goal ────────────────────────────────────────────────
         if self._mp_goal_future is None and self._mp_result_future is None:
@@ -211,28 +207,28 @@ class SearchArea(Node):
                 goal_msg,
                 feedback_callback=self._feedback_cb,
             )
-            return None
+            return None, ''
 
         # ── Phase 2: wait for acceptance ──────────────────────────────────────
         if self._mp_goal_future is not None and self._mp_result_future is None:
             if not self._mp_goal_future.done():
-                return None
+                return None, ''
 
             self._mp_goal_handle = self._mp_goal_future.result()
             self._mp_goal_future = None
 
             if not self._mp_goal_handle.accepted:
                 self.get_logger().error('[SearchArea] move_path rejected goal')
-                return False
+                return False, 'move_path rejected goal.'
 
             self.get_logger().info('[SearchArea] move_path accepted goal — waiting for result…')
             self._mp_result_future = self._mp_goal_handle.get_result_async()
-            return None
+            return None, ''
 
         # ── Phase 3: wait for result ──────────────────────────────────────────
         if self._mp_result_future is not None:
             if not self._mp_result_future.done():
-                return None
+                return None, ''
 
             result = self._mp_result_future.result()
             self._mp_result_future = None
@@ -240,12 +236,12 @@ class SearchArea(Node):
 
             if result.status == 4:   
                 self.get_logger().info('[SearchArea] move_path completed successfully')
-                return True
+                return True, ''
 
             self.get_logger().error(f'[SearchArea] move_path ended with status={result.status}')
-            return False
+            return False, f'move_path ended with status={result.status}.'
 
-        return None
+        return None, ''
 
 
     # ─────────────────────────────────────────────────────────────────────────
@@ -326,18 +322,10 @@ class SearchArea(Node):
         if self._robot_pose_raw is None:
             return None
         try:
-            gp = GeoPoint()
-            gp.latitude, gp.longitude, gp.altitude = origin_lat, origin_lon, 0.0
-            utm_ref = georef_utils.convert_latlon_to_utm(gp)
-
-            t = self._tf_buffer.lookup_transform(
-                target_frame=utm_ref.header.frame_id,
-                source_frame=self._robot_pose_raw.header.frame_id,
-                time=Time(seconds=0),
-                timeout=Duration(seconds=1))
-            robot_pose_utm = do_transform_pose_stamped(self._robot_pose_raw, t)
-
-            geo = georef_utils.convert_utm_to_latlon(robot_pose_utm)
+            point = PointStamped()
+            point.header.frame_id = self._robot_pose_raw.header.frame_id
+            point.point = self._robot_pose_raw.pose.position
+            geo = self._georef.point_stamped_to_geopoint(point)
             return _latlon_to_xy(geo.latitude, geo.longitude, origin_lat, origin_lon)
         except Exception as e:
             self.get_logger().warn(f'[Coverage] Position of the robot is not available: {e}')
@@ -580,6 +568,7 @@ def main(args=None):
     except KeyboardInterrupt:
         node.get_logger().info('Keyboard interrupt')
     finally:
+        node._georef.shutdown()
         executor.shutdown()
         node.destroy_node()
         if rclpy.ok():

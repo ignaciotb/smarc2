@@ -22,18 +22,13 @@ install(
 )
 
 install(
-  DIRECTORY robots/
-  DESTINATION share/${PROJECT_NAME}/robots/
-)
-
-install(
   DIRECTORY urdf/
   DESTINATION share/${PROJECT_NAME}/urdf/
 )
 
 install(
   PROGRAMS
-    scripts/joint_state_converter.py
+    #scripts/joint_state_converter.py
   DESTINATION lib/${PROJECT_NAME}
 )
 

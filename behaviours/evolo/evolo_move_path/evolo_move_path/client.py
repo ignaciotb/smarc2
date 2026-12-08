@@ -13,19 +13,22 @@ from geographic_msgs.msg import GeoPoint
 from tf2_ros import Buffer, TransformListener
 from tf2_geometry_msgs import do_transform_pose_stamped, do_transform_point
 from geometry_msgs.msg import PointStamped
-from smarc_utilities import georef_utils
-import tf_transformations
+from smarc_georef_cpp import GeorefUtils
+from transforms3d.euler import euler2quat
 
 from smarc_msgs.msg import GeofencePolygonsStamped
 from sensor_msgs.msg import NavSatFix
 from smarc_msgs.msg import Topics as SmarcTopics
-from rclpy.action import ActionClient as RosActionClient
+from smarc_action_base.gentler_service_client import GentlerServiceClient, ServiceClientState, ServiceReport
 
 
 class EvoloMovePathClient(Node):
+    # The reply arrives after the call returns. The timer logs it and sends the next polygon.
+    _GEOFENCE_REPLY_PERIOD_S = 0.2
 
     def __init__(self):
         super().__init__('evolo_move_path_client')
+        self._georef = GeorefUtils(node=self)
         self._action_client = ActionClient(self, BaseAction, 'move_path')
 
         self._tf_buffer   = Buffer()
@@ -35,13 +38,10 @@ class EvoloMovePathClient(Node):
         self.target_list = []
 
         # ── Publishers ────────────────────────────────────────────────────────
-        # Topic principal pour la visualisation des waypoints de mission
-        self.viz_pub         = self.create_publisher(MarkerArray, 'mission_visualisation',    10)
-        
-        # Autres topics de visualisation
-        self.path_pub        = self.create_publisher(Path,        'visual_path',      10)
-        self.dubins_path_pub = self.create_publisher(Path,        'dubins_path',      10)
-        self.attractor_pub   = self.create_publisher(Marker,      'attractor_marker', 10)
+        self.viz_pub         = self.create_publisher(MarkerArray, 'rviz/mission_visualisation', 10)
+        self.path_pub        = self.create_publisher(Path,        'rviz/visual_path',      10)
+        self.dubins_path_pub = self.create_publisher(Path,        'rviz/dubins_path',      10)
+        self.attractor_pub   = self.create_publisher(Marker,      'rviz/attractor_marker', 10)
         self.geofence_inside_pub  = self.create_publisher(MarkerArray, 'rviz/geofence_inside',  10)
         self.geofence_outside_pub = self.create_publisher(MarkerArray, 'rviz/geofence_outside', 10)
         self.allowed_soft_pub = self.create_publisher(MarkerArray, 'rviz/allowed_buffer_soft', 10)
@@ -59,16 +59,21 @@ class EvoloMovePathClient(Node):
             MarkerArray, 'rviz/island_buffer_hard', 10)
 
         # ── Subscribers ───────────────────────────────────────────────────────
+        self.declare_parameter('lidar_gps', 'Lidar/gps')
         self.gps_sub      = self.create_subscription(
-            NavSatFix, '/evolo/Lidar/gps', self._gps_callback, 10)
+            NavSatFix,
+            self.get_parameter('lidar_gps').get_parameter_value().string_value,
+            self._gps_callback, 10)
         self.polygons_sub = self.create_subscription(
-            GeofencePolygonsStamped, '/smarc/geofence_polygons',
+            GeofencePolygonsStamped, SmarcTopics.GEOFENCE_POLYGONS_TOPIC,
             self._geofence_polygons_callback, 10)
         self.odom_sub     = self.create_subscription(
-            Odometry, 'evolo/smarc/odom', self._odom_callback, 10)
+            Odometry, SmarcTopics.ODOM_TOPIC, self._odom_callback, 10)
 
-        self._geofence_start_client = RosActionClient(
-            self, BaseAction, 'smarc_start_geofence')
+        self._geofence = GentlerServiceClient(self, SmarcTopics.GEOFENCE_SERVICE_TOPIC)
+        self._geofence_left: list[dict] = []
+        self._geofence_name = ''
+        self.create_timer(self._GEOFENCE_REPLY_PERIOD_S, self._poll_geofence)
 
         self.robot_path_msg = Path()
         self.robot_path_msg.header.frame_id = self.frame_id
@@ -81,13 +86,13 @@ class EvoloMovePathClient(Node):
         geopoint.latitude  = point_list[0]
         geopoint.longitude = point_list[1]
         geopoint.altitude  = 0.0
-        utm_pt = georef_utils.convert_latlon_to_utm(geopoint)
+        utm_pt = self._georef.geopoint_to_point_stamped(geopoint)
         ps = PoseStamped()
         ps.header        = utm_pt.header
         ps.pose.position = utm_pt.point
         yaw = math.radians(point_list[2]) if len(point_list) > 2 else 0.0
-        q   = tf_transformations.quaternion_from_euler(0, 0, yaw)
-        ps.pose.orientation = Quaternion(x=q[0], y=q[1], z=q[2], w=q[3])
+        q = euler2quat(0, 0, yaw, axes='sxyz')
+        ps.pose.orientation = Quaternion(x=q[1], y=q[2], z=q[3], w=q[0])
         try:
             t = self._tf_buffer.lookup_transform(
                 target_frame=self.frame_id,
@@ -271,27 +276,51 @@ class EvoloMovePathClient(Node):
     # ─────────────────────────────────────────────────────────────────────────
     # Goal dispatch
     # ─────────────────────────────────────────────────────────────────────────
-    def _send_polygons_to_geofence(self, polygons: list):
-        if not self._geofence_start_client.wait_for_server(timeout_sec=5.0):
-            self.get_logger().warn('smarc_start_geofence not available, skipping')
+    def _send_polygons_to_geofence(self, polygons: list[dict]) -> None:
+        if not self._geofence.server_alive(timeout_s=5.0):
+            self.get_logger().warn('geofence service not available, skipping')
             return
-        for poly_def in polygons:
-            goal_msg = BaseAction.Goal()
-            payload = {
-                'stay_inside': poly_def['stay_inside'],
-                'ceiling_altitude': 1000.0,
-                'floor_altitude':   0.0,
-                'waypoints': [
-                    {'latitude': pt['lat'], 'longitude': pt['lon'], 'altitude': 0.0}
-                    for pt in poly_def['points']
-                ],
-            }
-            goal_msg.goal.data = json.dumps(payload)
-            self.get_logger().info(
-                f"Sending polygon '{poly_def['name']}' to geofence "
-                f"(stay_inside={poly_def['stay_inside']})"
-            )
-            self._geofence_start_client.send_goal_async(goal_msg)
+        # One call at a time. The timer sends the next polygon once this reply is in.
+        self._geofence_left = list(polygons)
+        self._send_one_geofence()
+
+    def _send_one_geofence(self) -> None:
+        if not self._geofence_left or self._geofence.state is not ServiceClientState.READY:
+            return
+        poly_def = self._geofence_left.pop(0)
+        # One set per polygon: the geofence adds each to what it already has.
+        # Kebab-case keys are what the geofence reads; the old underscore ones never matched.
+        params = {
+            'stay-inside': poly_def['stay_inside'],
+            'ceiling-altitude': 1000.0,
+            'floor-altitude':   0.0,
+            'waypoints': [
+                {'latitude': pt['lat'], 'longitude': pt['lon'], 'altitude': 0.0}
+                for pt in poly_def['points']
+            ],
+        }
+        self._geofence_name = poly_def['name']
+        self.get_logger().info(
+            f"Sending polygon '{poly_def['name']}' to geofence "
+            f"(stay_inside={poly_def['stay_inside']})"
+        )
+        if not self._geofence.call(params):
+            self._geofence_left.insert(0, poly_def)
+
+    def _poll_geofence(self) -> None:
+        report = self._geofence.poll()
+        if not report.answered:
+            return
+        self._log_geofence_reply(self._geofence_name, report)
+        self._geofence.get_ready()
+        self._send_one_geofence()
+
+    def _log_geofence_reply(self, polygon_name: str, report: ServiceReport) -> None:
+        # A refused polygon is not enforced, and the mission would otherwise run without it silently.
+        if report.accepted:
+            self.get_logger().info(f"Geofence took polygon '{polygon_name}'")
+        else:
+            self.get_logger().error(f"Geofence refused polygon '{polygon_name}': {report.failure_reason}")
 
 
     def _publish_payload_polygons(self, polygons):
@@ -383,7 +412,7 @@ class EvoloMovePathClient(Node):
         # avant la boucle d'attente
         probe = GeoPoint()
         probe.latitude, probe.longitude, probe.altitude = 58.8389422670, 17.6534623045, 0.0
-        zone_frame = georef_utils.convert_latlon_to_utm(probe).header.frame_id  # ex: "utm_33_V"
+        zone_frame = self._georef.geopoint_to_point_stamped(probe).header.frame_id  # ex: "utm_33_V"
 
         self.get_logger().info(f'Waiting for TF frame: {zone_frame}')
         while not self._tf_buffer.can_transform(
